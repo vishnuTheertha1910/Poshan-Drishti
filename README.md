@@ -60,7 +60,7 @@ cd poshan-drishti
 
 ```bash
 
-pip install fastapi uvicorn joblib numpy scikit-learn xgboost google-genai python-multipart
+pip install fastapi uvicorn joblib numpy scikit-learn xgboost google-genai python-multipart python-dotenv pytest httpx
 
 ```
 
@@ -73,6 +73,20 @@ Create a `.env` file in the root folder:
 GEMINI\_API\_KEY=your\_key\_here
 
 Get a free key at: https://aistudio.google.com/apikey
+
+Never paste the key into `main.py` — `.env` is git-ignored, the code is not.
+
+
+
+\## Security
+
+\- Users register with a username and password (min 8 characters). Passwords are stored as salted PBKDF2-SHA256 hashes, never in plain text.
+
+\- Registration returns a session token (valid 7 days). `/assess`, `/recommend`, `/history` and `/user/{username}` require `Authorization: Bearer <token>`, and users can only access their own data.
+
+\- CORS only allows `http://localhost:3000` by default; set `ALLOWED_ORIGINS` in `.env` for other frontends.
+
+\- Run the auth tests with `pytest` from the repo root.
 
 
 

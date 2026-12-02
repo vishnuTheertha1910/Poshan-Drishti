@@ -84,7 +84,7 @@ export default function FoodSelect({ go, user, setResults }) {
       // Step 1: run assessment
       const assessRes = await fetch(`${API}/assess`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${user.token}` },
         body: JSON.stringify({ username: user.username, food_log: foodLog }),
       });
       if (!assessRes.ok) {
@@ -97,7 +97,7 @@ export default function FoodSelect({ go, user, setResults }) {
       try {
         const recRes = await fetch(`${API}/recommend`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${user.token}` },
           body: JSON.stringify({ username: user.username, food_log: foodLog }),
         });
         if (recRes.ok) {

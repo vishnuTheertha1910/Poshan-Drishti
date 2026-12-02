@@ -185,7 +185,7 @@ export default function Results({ go, user, results }) {
               </div>
             ) : (
               <div style={{ background: '#FFFBEB', border: '1px solid #FDE68A', borderRadius: '12px', padding: '16px', fontSize: '0.85rem', color: '#92400E' }}>
-                ⚠️ Could not load AI recommendations. Make sure your Gemini API key is valid in main.py and the backend is running.
+                ⚠️ Could not load AI recommendations. Make sure GEMINI_API_KEY is set in the backend's .env file and the backend is running.
               </div>
             )}
             <div style={{ marginTop: '16px', background: '#F8FAFC', border: '1px solid #E2E8F0', borderRadius: '10px', padding: '12px', fontSize: '0.75rem', color: '#94A3B8', textAlign: 'center' }}>

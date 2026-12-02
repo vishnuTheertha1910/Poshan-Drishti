@@ -11,7 +11,9 @@ export default function History({ go, user }) {
 
   useEffect(() => {
     if (!user?.username) { go('landing'); return; }
-    fetch(`${API}/history/${user.username}`)
+    fetch(`${API}/history/${encodeURIComponent(user.username)}`, {
+      headers: { Authorization: `Bearer ${user.token}` },
+    })
       .then(r => {
         if (!r.ok) throw new Error('Failed to load history');
         return r.json();

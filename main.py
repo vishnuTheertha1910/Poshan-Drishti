@@ -1,41 +1,54 @@
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Depends, Header
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from typing import List, Optional
 import joblib
 import numpy as np
 import sqlite3
 import json
 import os
-from datetime import datetime
+import hashlib
+import hmac
+import secrets
+from datetime import datetime, timedelta
 
-app = FastAPI(title="Poshan Drishti API")   
+# Load variables from a local .env file if python-dotenv is installed.
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    pass
+
+app = FastAPI(title="Poshan Drishti API")
+
+# Only the frontend's own origin may call the API from a browser.
+# Comma-separated list, e.g. ALLOWED_ORIGINS=http://localhost:3000,https://myapp.com
+ALLOWED_ORIGINS = [o.strip() for o in os.environ.get("ALLOWED_ORIGINS", "http://localhost:3000").split(",") if o.strip()]
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=ALLOWED_ORIGINS,
+    allow_methods=["GET", "POST"],
+    allow_headers=["Content-Type", "Authorization"],
 )
 
 # ── Gemini API ─────────────────────────────────────────────────
-# Put your key in a .env file or set as environment variable:
-#   Windows: set GEMINI_API_KEY=AIza...
-#   Mac/Linux: export GEMINI_API_KEY=AIza...
-# Or paste it directly below (not recommended for production)
-GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "AIzaSyAL7SSXoEozRX2F0i_SjTo4cvkFkFBvbMk")
+# The key is read ONLY from the environment (or a git-ignored .env file).
+# Never paste a key into this file: the repo is public.
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
 
 gemini_client = None
-try:
-    from google import genai as google_genai
-    gemini_client = google_genai.Client(api_key=GEMINI_API_KEY)
-    print("✅ Gemini client loaded")
-except ImportError:
-    print("⚠️  google-genai not installed. Run: pip install google-genai")
-except Exception as e:
-        import traceback
-        traceback.print_exc()
-        raise HTTPException(status_code=500, detail=f"Gemini error: {str(e)}")
+if not GEMINI_API_KEY:
+    print("⚠️  GEMINI_API_KEY not set — /recommend will be unavailable. Add it to .env")
+else:
+    try:
+        from google import genai as google_genai
+        gemini_client = google_genai.Client(api_key=GEMINI_API_KEY)
+        print("✅ Gemini client loaded")
+    except ImportError:
+        print("⚠️  google-genai not installed. Run: pip install google-genai")
+    except Exception as e:
+        print(f"⚠️  Could not create Gemini client: {e}")
 
 # ── Constants ──────────────────────────────────────────────────
 NUTRIENTS = ["Iron", "Vitamin_B12", "Vitamin_A", "Calcium", "Zinc", "Folate"]
@@ -89,7 +102,8 @@ for nutrient in NUTRIENTS:
 print("✅ All 6 models loaded successfully!")
 
 # ── SQLite ─────────────────────────────────────────────────────
-DB_PATH = "nutrisense.db"
+DB_PATH = os.environ.get("POSHAN_DB_PATH", "nutrisense.db")
+TOKEN_TTL_DAYS = 7
 
 def get_db():
     con = sqlite3.connect(DB_PATH)
@@ -115,10 +129,66 @@ def init_db():
         week_number INTEGER,
         created_at DATETIME DEFAULT CURRENT_TIMESTAMP
     )""")
+    con.execute("""CREATE TABLE IF NOT EXISTS sessions (
+        token_hash TEXT PRIMARY KEY,
+        username TEXT,
+        expires_at TEXT
+    )""")
+    # Older databases were created without a password column — add it.
+    cols = {r["name"] for r in con.execute("PRAGMA table_info(users)").fetchall()}
+    if "password_hash" not in cols:
+        con.execute("ALTER TABLE users ADD COLUMN password_hash TEXT")
     con.commit()
     con.close()
 
 init_db()
+
+# ── Auth helpers ───────────────────────────────────────────────
+# Passwords: PBKDF2-SHA256 with a random salt (Python standard library only).
+# Sessions: random bearer token; only its SHA-256 hash is stored in the DB.
+PBKDF2_ITERATIONS = 200_000
+
+def hash_password(password: str) -> str:
+    salt = secrets.token_hex(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode(), bytes.fromhex(salt), PBKDF2_ITERATIONS).hex()
+    return f"{salt}${digest}"
+
+def verify_password(password: str, stored: Optional[str]) -> bool:
+    if not stored or "$" not in stored:
+        return False
+    salt, digest = stored.split("$", 1)
+    candidate = hashlib.pbkdf2_hmac("sha256", password.encode(), bytes.fromhex(salt), PBKDF2_ITERATIONS).hex()
+    return hmac.compare_digest(candidate, digest)
+
+def _token_hash(token: str) -> str:
+    return hashlib.sha256(token.encode()).hexdigest()
+
+def create_session(username: str) -> str:
+    token = secrets.token_urlsafe(32)
+    expires = (datetime.utcnow() + timedelta(days=TOKEN_TTL_DAYS)).isoformat()
+    con = get_db()
+    con.execute("INSERT INTO sessions (token_hash, username, expires_at) VALUES (?,?,?)",
+                (_token_hash(token), username, expires))
+    con.commit()
+    con.close()
+    return token
+
+def current_user(authorization: Optional[str] = Header(None)) -> str:
+    """FastAPI dependency: returns the username for a valid 'Bearer <token>' header."""
+    if not authorization or not authorization.lower().startswith("bearer "):
+        raise HTTPException(status_code=401, detail="Not logged in")
+    token = authorization.split(" ", 1)[1].strip()
+    con = get_db()
+    row = con.execute("SELECT username, expires_at FROM sessions WHERE token_hash=?",
+                      (_token_hash(token),)).fetchone()
+    con.close()
+    if not row or datetime.fromisoformat(row["expires_at"]) < datetime.utcnow():
+        raise HTTPException(status_code=401, detail="Session expired or invalid. Please log in again.")
+    return row["username"]
+
+def require_same_user(requested: str, logged_in: str):
+    if requested != logged_in:
+        raise HTTPException(status_code=403, detail="You can only access your own data")
 
 # ── Helper functions ───────────────────────────────────────────
 def get_rda(age, sex):
@@ -195,7 +265,8 @@ class FoodItem(BaseModel):
     portion: str
 
 class UserProfile(BaseModel):
-    username: str
+    username: str = Field(min_length=3, max_length=40)
+    password: str = Field(min_length=8, max_length=128)
     name: str
     age: int
     sex: str
@@ -213,33 +284,66 @@ class AssessmentRequest(BaseModel):
 def root():
     return {"message": "Poshan Drishti API is running!", "models_loaded": len(models)}
 
+class LoginRequest(BaseModel):
+    username: str
+    password: str
+
 @app.post("/user/register")
 def register_user(profile: UserProfile):
+    """
+    New username  -> creates the account.
+    Existing user -> updates the profile ONLY if the password matches
+                     (so nobody can overwrite someone else's profile).
+    Returns a bearer token for the other endpoints.
+    """
     con = get_db()
     try:
-        con.execute("""INSERT OR REPLACE INTO users
-            (username, name, age, sex, weight, diet_type, activity, monthly_budget)
-            VALUES (?,?,?,?,?,?,?,?)""",
-            (profile.username, profile.name, profile.age, profile.sex,
-             profile.weight, profile.diet_type, profile.activity, profile.monthly_budget))
+        existing = con.execute("SELECT password_hash FROM users WHERE username=?",
+                               (profile.username,)).fetchone()
+        fields = (profile.name, profile.age, profile.sex, profile.weight,
+                  profile.diet_type, profile.activity, profile.monthly_budget)
+        if existing is None:
+            con.execute("""INSERT INTO users
+                (username, name, age, sex, weight, diet_type, activity, monthly_budget, password_hash)
+                VALUES (?,?,?,?,?,?,?,?,?)""",
+                (profile.username, *fields, hash_password(profile.password)))
+        else:
+            if not verify_password(profile.password, existing["password_hash"]):
+                raise HTTPException(status_code=409,
+                                    detail="Username already taken, or wrong password")
+            con.execute("""UPDATE users SET name=?, age=?, sex=?, weight=?, diet_type=?,
+                activity=?, monthly_budget=? WHERE username=?""",
+                (*fields, profile.username))
         con.commit()
-        return {"status": "success", "message": f"User {profile.name} registered!"}
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e))
     finally:
         con.close()
+    token = create_session(profile.username)
+    return {"status": "success", "message": f"Welcome, {profile.name}!", "token": token}
+
+@app.post("/user/login")
+def login(req: LoginRequest):
+    con = get_db()
+    row = con.execute("SELECT password_hash FROM users WHERE username=?", (req.username,)).fetchone()
+    con.close()
+    if not row or not verify_password(req.password, row["password_hash"]):
+        raise HTTPException(status_code=401, detail="Wrong username or password")
+    return {"token": create_session(req.username)}
 
 @app.get("/user/{username}")
-def get_user(username: str):
+def get_user(username: str, me: str = Depends(current_user)):
+    require_same_user(username, me)
     con = get_db()
     row = con.execute("SELECT * FROM users WHERE username=?", (username,)).fetchone()
     con.close()
     if not row:
         raise HTTPException(status_code=404, detail="User not found")
-    return dict(row)
+    user = dict(row)
+    user.pop("password_hash", None)
+    return user
 
 @app.post("/assess")
-def run_assessment(request: AssessmentRequest):
+def run_assessment(request: AssessmentRequest, me: str = Depends(current_user)):
+    require_same_user(request.username, me)
     con  = get_db()
     user = con.execute("SELECT * FROM users WHERE username=?", (request.username,)).fetchone()
     con.close()
@@ -294,7 +398,8 @@ def run_assessment(request: AssessmentRequest):
     }
 
 @app.get("/history/{username}")
-def get_history(username: str):
+def get_history(username: str, me: str = Depends(current_user)):
+    require_same_user(username, me)
     con  = get_db()
     rows = con.execute(
         "SELECT * FROM assessments WHERE username=? ORDER BY created_at DESC LIMIT 10",
@@ -312,7 +417,8 @@ def get_history(username: str):
     return {"history": history}
 
 @app.post("/recommend")
-def get_recommendations(request: AssessmentRequest):
+def get_recommendations(request: AssessmentRequest, me: str = Depends(current_user)):
+    require_same_user(request.username, me)
     if not gemini_client:
         raise HTTPException(status_code=503, detail="Gemini API not configured. Set GEMINI_API_KEY environment variable.")
 
@@ -371,4 +477,5 @@ Do not give medical advice or suggest supplements unless diet is insufficient.
         )
         return {"recommendation": response.text}
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Gemini error: {str(e)}")
+        print(f"Gemini error: {e}")  # full detail stays in the server log
+        raise HTTPException(status_code=502, detail="AI recommendation service failed. Try again later.")

@@ -4,7 +4,7 @@ const API = 'http://localhost:8000';
 
 export default function Profile({ go, setUser }) {
   const [form, setForm] = useState({
-    username: '', name: '', age: 25, sex: 'Female',
+    username: '', password: '', name: '', age: 25, sex: 'Female',
     weight: 55, diet_type: 'Vegetarian',
     activity: 'Moderate', monthly_budget: 5000,
   });
@@ -17,6 +17,9 @@ export default function Profile({ go, setUser }) {
     if (!form.username.trim() || !form.name.trim()) {
       setError('Please fill in username and name.'); return;
     }
+    if (form.password.length < 8) {
+      setError('Password must be at least 8 characters.'); return;
+    }
     setLoading(true); setError('');
     try {
       const res = await fetch(`${API}/user/register`, {
@@ -24,8 +27,14 @@ export default function Profile({ go, setUser }) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ ...form, age: Number(form.age), weight: Number(form.weight), monthly_budget: Number(form.monthly_budget) }),
       });
+      if (res.status === 409) {
+        setError('That username is taken, or the password is wrong.'); setLoading(false); return;
+      }
       if (!res.ok) throw new Error('Registration failed');
-      setUser(form);
+      const data = await res.json();
+      // Keep the token in memory only; never keep the password.
+      const { password, ...profile } = form;
+      setUser({ ...profile, token: data.token });
       go('food');
     } catch (e) {
       setError('Could not connect to server. Make sure the backend is running.');
@@ -49,6 +58,10 @@ export default function Profile({ go, setUser }) {
         <div className="field">
           <label>Username (unique ID)</label>
           <input placeholder="e.g. priya_sharma" value={form.username} onChange={e => set('username', e.target.value)} />
+        </div>
+        <div className="field">
+          <label>Password (min 8 characters)</label>
+          <input type="password" autoComplete="current-password" value={form.password} onChange={e => set('password', e.target.value)} />
         </div>
         <div className="field">
           <label>Full Name</label>
